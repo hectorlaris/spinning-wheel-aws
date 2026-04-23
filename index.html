@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Earth Day Spinning Wheel</title>
+    <style>
+        /* Earth Day theme — earthy soil/forest background */
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background-color: #1b3a1f;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            font-family: Georgia, serif;
+            color: #d4e6b5;
+        }
+
+        /* Wheel + pointer sit side-by-side in a row */
+        #wheel-container {
+            display: flex;
+            align-items: center;
+            gap: 0;
+        }
+
+        canvas#wheel {
+            display: block;
+        }
+
+        /* Right-pointing CSS triangle pointer */
+        #pointer {
+            width: 0;
+            height: 0;
+            border-top: 20px solid transparent;
+            border-bottom: 20px solid transparent;
+            border-left: 36px solid #a7c957;
+            /* lime earth tone */
+            flex-shrink: 0;
+        }
+
+        /* Spin button — earth-tone styling */
+        #spinBtn {
+            margin-top: 24px;
+            padding: 12px 36px;
+            font-size: 1.1rem;
+            font-family: Georgia, serif;
+            background-color: #386641;
+            color: #d4e6b5;
+            border: 2px solid #a7c957;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: background-color 0.2s, color 0.2s;
+        }
+
+        #spinBtn:hover:not(:disabled) {
+            background-color: #a7c957;
+            color: #1b3a1f;
+        }
+
+        #spinBtn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        /* Earth Day heading */
+        #heading {
+            font-size: 2rem;
+            margin-bottom: 20px;
+            color: #a7c957;
+            letter-spacing: 0.05em;
+        }
+
+        /* Winner result display */
+        #result {
+            margin-top: 16px;
+            font-size: 1.3rem;
+            color: #a7c957;
+            min-height: 1.6em;
+            text-align: center;
+        }
+    </style>
+</head>
+
+<body>
+    <h1 id="heading">Earth Day 🌍</h1>
+    <div id="wheel-container">
+        <canvas id="wheel" width="400" height="400">
+            <p>Your browser does not support the canvas element. Please upgrade to a modern browser.</p>
+        </canvas>
+        <div id="pointer"></div>
+    </div>
+
+    <button id="spinBtn">Spin</button>
+
+    <p id="result"></p>
+
+    <script>
+        // --- Data ---
+        const NAMES = ["Forest", "Ocean", "River", "Meadow", "Terra", "Breeze", "Coral", "Willow"];
+        const COLORS = [
+            "#2d6a4f", // deep forest green
+            "#1e6091", // ocean blue
+            "#52b788", // leaf green
+            "#74c69d", // mint
+            "#a7c957", // lime
+            "#386641", // dark green
+            "#6a994e", // fern
+            "#457b9d"  // sky blue
+        ];
+
+        /**
+         * Pure function: returns the slot index (0..n-1) aligned with the
+         * right-side pointer (angle 0) for a given cumulative rotation angle.
+         * @param {number} angle - cumulative rotation in radians
+         * @param {number} n     - number of slots
+         * @returns {number} integer index in [0, n-1]
+         */
+        function computeWinnerIndex(angle, n)
+        {
+            const normalized = ((angle % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+            const slotAngle = (2 * Math.PI) / n;
+            return Math.floor((2 * Math.PI - normalized) / slotAngle) % n;
+        }
+
+        // --- Rendering ---
+        const canvas = document.getElementById("wheel");
+        const ctx = canvas.getContext("2d");
+        const N = NAMES.length;
+
+        /**
+         * Draws the wheel at the given cumulative rotation offset.
+         * @param {number} angle - rotation offset in radians
+         */
+        function drawWheel(angle)
+        {
+            const cx = canvas.width / 2;
+            const cy = canvas.height / 2;
+            const radius = Math.min(cx, cy) - 4;
+            const sliceAngle = (2 * Math.PI) / N;
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            for (let i = 0; i < N; i++)
+            {
+                const startAngle = angle + i * sliceAngle;
+                const endAngle = startAngle + sliceAngle;
+
+                // Draw filled arc segment
+                ctx.beginPath();
+                ctx.moveTo(cx, cy);
+                ctx.arc(cx, cy, radius, startAngle, endAngle);
+                ctx.closePath();
+                ctx.fillStyle = COLORS[i % COLORS.length];
+                ctx.fill();
+                ctx.strokeStyle = "#1b3a1f";
+                ctx.lineWidth = 2;
+                ctx.stroke();
+
+                // Draw centered label text
+                const midAngle = startAngle + sliceAngle / 2;
+                const textRadius = radius * 0.65;
+                const tx = cx + textRadius * Math.cos(midAngle);
+                const ty = cy + textRadius * Math.sin(midAngle);
+
+                ctx.save();
+                ctx.translate(tx, ty);
+                ctx.rotate(midAngle + Math.PI / 2);
+                ctx.fillStyle = "#ffffff";
+                ctx.font = "bold 14px Georgia, serif";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(NAMES[i], 0, 0);
+                ctx.restore();
+            }
+        }
+
+        // Render initial wheel on page load
+        drawWheel(0);
+
+        // --- Animation state ---
+        let currentAngle = 0;
+        let isSpinning = false;
+
+        /**
+         * Cubic ease-out: decelerates from fast to slow.
+         * @param {number} t - progress in [0, 1]
+         * @returns {number} eased value in [0, 1]
+         */
+        function easeOutCubic(t)
+        {
+            return 1 - Math.pow(1 - t, 3);
+        }
+
+        /**
+         * Initiates a spin animation. Picks a random winner, animates the
+         * wheel with cubic ease-out, then displays the winner's name.
+         */
+        function spin()
+        {
+            if (isSpinning) return; // guard against concurrent spins
+
+            isSpinning = true;
+            const spinBtn = document.getElementById("spinBtn");
+            const result = document.getElementById("result");
+            spinBtn.disabled = true;
+            result.textContent = "";
+
+            // Pick a random winner index
+            const winnerIndex = Math.floor(Math.random() * N);
+
+            // Compute the target angle so winnerIndex lands under the pointer.
+            // The pointer is at angle 0 (right side). Slot i starts at i*(2π/N).
+            // We want the midpoint of winnerIndex's slot to face angle 0.
+            const slotAngle = (2 * Math.PI) / N;
+            const winnerMid = winnerIndex * slotAngle + slotAngle / 2;
+            // Alignment offset: how much extra rotation brings winnerMid to 0
+            const alignOffset = (2 * Math.PI - winnerMid) % (2 * Math.PI);
+
+            // Add 5–8 full rotations for visual effect
+            const extraRotations = (5 + Math.random() * 3) * 2 * Math.PI;
+            const totalRotation = extraRotations + alignOffset;
+            const startAngle = currentAngle;
+            const targetAngle = startAngle + totalRotation;
+
+            const duration = 4000; // ms
+            let startTime = null;
+
+            function frame(timestamp)
+            {
+                if (!startTime) startTime = timestamp;
+                const elapsed = timestamp - startTime;
+                const t = Math.min(elapsed / duration, 1);
+                const eased = easeOutCubic(t);
+
+                currentAngle = startAngle + totalRotation * eased;
+                drawWheel(currentAngle);
+
+                if (t < 1)
+                {
+                    requestAnimationFrame(frame);
+                } else
+                {
+                    // Animation complete
+                    currentAngle = targetAngle;
+                    drawWheel(currentAngle);
+                    result.textContent = NAMES[winnerIndex];
+                    spinBtn.disabled = false;
+                    isSpinning = false;
+                }
+            }
+
+            requestAnimationFrame(frame);
+        }
+
+        // Attach spin to button click
+        document.getElementById("spinBtn").addEventListener("click", spin);
+    </script>
+</body>
+
+</html>

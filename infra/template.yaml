@@ -1,0 +1,77 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Spinning Wheel static site hosted on S3 + CloudFront with OAC
+
+Resources:
+
+  SpinningWheelBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Suspended
+
+  SpinningWheelOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: SpinningWheelOAC
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SpinningWheelDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        DefaultRootObject: index.html
+        Enabled: true
+        DefaultCacheBehavior:
+          TargetOriginId: SpinningWheelS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized managed policy
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+        Origins:
+          - Id: SpinningWheelS3Origin
+            DomainName: !GetAtt SpinningWheelBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SpinningWheelOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+
+  SpinningWheelBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SpinningWheelBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOACAccess
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${SpinningWheelBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${SpinningWheelDistribution}'
+
+Outputs:
+  BucketName:
+    Description: Name of the S3 bucket storing static files
+    Value: !Ref SpinningWheelBucket
+    Export:
+      Name: SpinningWheelBucketName
+
+  DistributionDomainName:
+    Description: CloudFront distribution domain name
+    Value: !GetAtt SpinningWheelDistribution.DomainName
+    Export:
+      Name: SpinningWheelDistributionDomainName
