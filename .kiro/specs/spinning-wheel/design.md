@@ -2,142 +2,226 @@
 
 ## Overview
 
-A single HTML file with inline CSS and JavaScript that renders a spinning prize wheel on a `<canvas>` element, themed for Earth Day (April 22). The page uses an earth-tone color palette (greens, blues), nature-inspired slot names, and a simple earthy background. A fixed arrow pointer sits to the right of the wheel. Clicking "Spin" picks a random winner, animates the wheel with easing, then displays the winner's name. No external dependencies.
+A real-time, session-isolated spinning wheel for live events. The presenter opens `index.html`, which generates a unique `sessionId`, displays a QR code linking to `register.html?sessionId=<id>`, and connects to a WebSocket API. Participants scan the QR code, enter their name on the mobile-friendly `register.html`, and their name appears on the wheel in real time. The presenter spins the wheel; when it stops, the winner is broadcast to all participants via WebSocket — the winner sees a celebration, others see who won. A Clear button resets all names for a fresh draw.
 
-The application is hosted on AWS: static files are stored in a private S3 bucket and delivered globally via a CloudFront distribution with HTTPS enforced. All infrastructure is defined as code (CloudFormation) and deployed using the `workshop` AWS profile in `us-east-1`.
+All infrastructure is defined in an AWS SAM template (`infra/template.yaml`) and deployed with the `workshop` profile in `us-east-1`. The existing S3 + CloudFront hosting is migrated into the SAM template alongside the new serverless backend.
 
 ## Architecture
 
-Everything lives in one file: `index.html`.
-
 ```
-index.html
-├── <style>   — layout and minimal styling
-├── <canvas>  — wheel drawing surface
-├── <div>     — pointer (CSS triangle)
-├── <button>  — Spin_Button
-├── <p>       — result display area
-└── <script>  — all application logic
-```
-
-The script is structured into three concerns:
-
-1. **Data** — static array of dummy names and colors.
-2. **Rendering** — `drawWheel(angle)` paints the canvas at a given rotation.
-3. **Animation** — `spin()` computes a target angle, runs a `requestAnimationFrame` loop with ease-out, then resolves the winner.
-
-### AWS Hosting Architecture
-
-```
-User (HTTPS)
-    │
-    ▼
+Participants (mobile)          Presenter (desktop)
+      │                               │
+      │  HTTPS (register.html)        │  HTTPS (index.html)
+      ▼                               ▼
 CloudFront Distribution (us-east-1, HTTPS only)
-    │  Origin Access Control (OAC)
-    ▼
-S3 Bucket (private, static files)
-    ├── index.html
-    └── wheel.js  (optional extracted script)
+      │                               │
+      ▼                               ▼
+S3 Bucket (private)          API Gateway (HTTP + WebSocket)
+  index.html                         │
+  register.html              ┌───────┴────────┐
+                             │                │
+                      REST API           WebSocket API
+                      POST /register     $connect
+                      DELETE /register   $disconnect
+                             │           $default
+                             ▼                │
+                      Register_Lambda   Connect_Lambda
+                             │                │
+                             ▼                ▼
+                      Registrations_Table  Connections_Table
+                             │
+                             └──► Broadcast_Lambda ──► WebSocket connections
 ```
 
 ```mermaid
 graph TD
-    User["Browser (HTTPS)"] -->|HTTPS request| CF["CloudFront Distribution\n(us-east-1)"]
-    CF -->|HTTP redirect| CF
-    CF -->|OAC signed request| S3["S3 Bucket (private)\nindex.html, wheel.js"]
-    S3 -->|Static file| CF
-    CF -->|Response| User
+    Participant["Participant (mobile)\nregister.html"] -->|HTTPS| CF["CloudFront Distribution"]
+    Presenter["Presenter (desktop)\nindex.html"] -->|HTTPS| CF
+    CF -->|OAC| S3["S3 Bucket\nindex.html, register.html"]
+    Presenter -->|WebSocket| WSAPI["WebSocket API\n(API Gateway)"]
+    Participant -->|WebSocket| WSAPI
+    Participant -->|POST /register\nDELETE /register| RESTAPI["REST API\n(API Gateway)"]
+    RESTAPI --> RegLambda["Register_Lambda"]
+    WSAPI --> ConnLambda["Connect_Lambda"]
+    RegLambda --> RegTable["Registrations_Table\n(DynamoDB + TTL)"]
+    ConnLambda --> ConnTable["Connections_Table\n(DynamoDB + TTL)"]
+    RegLambda --> BroadcastLambda["Broadcast_Lambda"]
+    BroadcastLambda --> ConnTable
+    BroadcastLambda -->|postToConnection| WSAPI
 ```
 
-Key design decisions:
+### Key Design Decisions
 
-- **Origin Access Control (OAC)** — replaces the legacy Origin Access Identity (OAI). The S3 bucket policy grants `s3:GetObject` only to the CloudFront service principal scoped to the specific distribution.
-- **HTTP → HTTPS redirect** — CloudFront viewer protocol policy set to `redirect-to-https`.
-- **No public S3 access** — `BlockPublicAcls`, `BlockPublicPolicy`, `IgnorePublicAcls`, and `RestrictPublicBuckets` are all `true` on the bucket.
-- **CloudFormation stack** — all resources (`AWS::S3::Bucket`, `AWS::S3::BucketPolicy`, `AWS::CloudFront::Distribution`, `AWS::CloudFront::OriginAccessControl`) are declared in `infra/template.yaml`.
-- **Deployment script** — `infra/deploy.sh` deploys/updates the stack then syncs files with `aws s3 sync --profile workshop`.
+- **Session isolation via `sessionId`**: A UUID generated client-side on page load and stored in `sessionStorage`. All DynamoDB keys and WebSocket broadcasts are scoped to this ID.
+- **SAM template**: Replaces the standalone CloudFormation template. All resources (S3, CloudFront, API Gateway, Lambda, DynamoDB) are in one `infra/template.yaml`.
+- **Dynamic names**: The static `NAMES` array is removed. Names come exclusively from the Registrations_Table via WebSocket on connect and via `name-added` events thereafter.
+- **TTL on DynamoDB**: Both tables have a `ttl` attribute (Unix epoch seconds). Records expire automatically, avoiding manual cleanup.
+- **Broadcast_Lambda**: Invoked synchronously by Register_Lambda after a write. Iterates Connections_Table for the session and calls `ApiGatewayManagementApi.postToConnection`. Stale connections (410 Gone) are deleted.
+- **QR code**: Generated client-side using the `qrcode` library loaded from a CDN (no build step required).
 
 ## Components and Interfaces
+
+### index.html — Presenter Page
+
+Responsibilities:
+- Generate/retrieve `sessionId` from `sessionStorage`.
+- Render the spinning wheel on a `<canvas>` element.
+- Display a QR code encoding `https://<domain>/register.html?sessionId=<id>`.
+- Connect to the WebSocket API; handle `name-added`, `names-cleared`, and `winner` messages.
+- On connect, request the current name list for the session.
+- Provide Spin and Clear buttons.
+- On spin completion, call `POST /winner` (or send a WebSocket message) to broadcast the winner.
+
+### register.html — Participant Registration Page
+
+Responsibilities:
+- Read `sessionId` from the URL query string.
+- Display a name input and submit button (mobile-friendly).
+- On submit: `POST /register` with `{ sessionId, name }`.
+- On success: connect to WebSocket API with `sessionId`; display confirmation.
+- On `winner` message: show celebration if winner matches own name, otherwise show winner name.
 
 ### Canvas Wheel Renderer
 
 ```
-drawWheel(currentAngle: number) → void
+drawWheel(names: string[], currentAngle: number) → void
 ```
 
 - Clears the canvas.
-- Divides 2π into `N` equal arcs (one per slot).
-- For each slot: fills the arc with its color, strokes a border, then draws the label text rotated to the arc's midpoint.
-- `currentAngle` is the cumulative rotation offset in radians.
+- If `names` is empty, draws a placeholder circle with instructional text.
+- Divides 2π into `N` equal arcs (one per name).
+- For each slot: fills the arc with a color from the palette, strokes a border, draws the label text rotated to the arc's midpoint.
+
+### computeWinnerIndex
+
+```
+computeWinnerIndex(angle: number, n: number) → number
+```
+
+Pure function. Returns the slot index (0-based) aligned with the pointer (right side, 0 radians) for a given cumulative rotation angle.
+
+```js
+const normalized = ((angle % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+const slotAngle = (2 * Math.PI) / n;
+return Math.floor((2 * Math.PI - normalized) / slotAngle) % n;
+```
 
 ### Spin Controller
 
 ```
-spin() → void
+spin(names: string[]) → void
 ```
 
-- Guards against concurrent spins (`isSpinning` flag).
-- Picks `winnerIndex` randomly.
-- Computes `targetAngle` so that `winnerIndex` lands under the pointer (right side, 0 radians).
-- Adds 5–8 full rotations for visual effect.
-- Runs `requestAnimationFrame` loop applying an ease-out cubic function.
-- On completion: calls `drawWheel`, shows winner name, re-enables button.
+- Guards: `isSpinning` flag; fewer than 2 names → show message and return.
+- Picks `winnerIndex` via `Math.random()`.
+- Computes `targetAngle` (5–8 full rotations + alignment offset).
+- Disables Spin_Button and Clear_Button.
+- Runs `requestAnimationFrame` loop with cubic ease-out.
+- On completion: calls `drawWheel`, shows winner name, re-enables buttons, sends winner broadcast via WebSocket.
 
-### Pointer
+### Register_Lambda
 
-A pure-CSS right-pointing triangle `<div>` absolutely positioned to the right of the canvas center. No JavaScript involvement.
+Runtime: Node.js 20.x
 
-### Result Display
+Routes:
+- `POST /register`: Validates `sessionId` and `name` (non-empty, ≤ 64 chars). Writes to Registrations_Table with TTL = now + 24 h. Invokes Broadcast_Lambda with `{ type: "name-added", sessionId, name }`. Returns 201.
+- `DELETE /register`: Deletes all items for `sessionId` from Registrations_Table. Invokes Broadcast_Lambda with `{ type: "names-cleared", sessionId }`. Returns 204.
 
-A `<p id="result">` element. Updated via `textContent` after the wheel stops.
+### Connect_Lambda
+
+Runtime: Node.js 20.x
+
+Routes:
+- `$connect`: Stores `{ connectionId, sessionId, ttl }` in Connections_Table. Returns 200.
+- `$disconnect`: Deletes the connection record. Returns 200.
+- `$default`: If message type is `get-names`, queries Registrations_Table for the session and sends the list back to the requesting connection only.
+
+### Broadcast_Lambda
+
+Runtime: Node.js 20.x
+
+Invoked synchronously by Register_Lambda and by the presenter's WebSocket message (winner broadcast).
+
+- Queries Connections_Table for all connections with the given `sessionId`.
+- For each connection, calls `ApiGatewayManagementApi.postToConnection`.
+- On 410 GoneException: deletes the stale connection record from Connections_Table.
+
+### REST API (API Gateway HTTP API)
+
+| Method | Path | Lambda | Description |
+|---|---|---|---|
+| POST | /register | Register_Lambda | Register a participant name |
+| DELETE | /register | Register_Lambda | Clear all names for a session |
+
+CORS: Allow origin `*`, methods `POST, DELETE, OPTIONS`.
+
+### WebSocket API (API Gateway WebSocket API)
+
+| Route | Lambda | Description |
+|---|---|---|
+| $connect | Connect_Lambda | Store connection + sessionId |
+| $disconnect | Connect_Lambda | Remove connection record |
+| $default | Connect_Lambda | Handle `get-names` requests |
+
+WebSocket URL format: `wss://<ws-api-id>.execute-api.us-east-1.amazonaws.com/<stage>?sessionId=<id>`
 
 ## Data Models
 
-The theme is Earth Day. Names are nature/environment-inspired and the color palette uses earth tones (greens, blues, browns).
+### Connections_Table (DynamoDB)
 
-```js
-const NAMES = [
-  "Forest", "Ocean", "River", "Meadow", "Terra", "Breeze",
-  "Coral", "Willow"
-];
-
-const COLORS = [
-  "#2d6a4f", // deep forest green
-  "#1e6091", // ocean blue
-  "#52b788", // leaf green
-  "#74c69d", // mint
-  "#a7c957", // lime
-  "#386641", // dark green
-  "#6a994e", // fern
-  "#457b9d"  // sky blue
-];
-
-// Runtime state
-let currentAngle = 0;   // radians — cumulative wheel rotation
-let isSpinning = false;  // guard flag
-```
-
-Each slot `i` spans the arc from `currentAngle + i*(2π/N)` to `currentAngle + (i+1)*(2π/N)`.
-
-The winning slot under the pointer (right side, angle 0) is determined by:
-
-```js
-// Normalize angle to [0, 2π)
-const normalized = ((currentAngle % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
-const slotAngle = (2 * Math.PI) / N;
-const winnerIndex = Math.floor((2 * Math.PI - normalized) / slotAngle) % N;
-```
-
-### Infrastructure Resources
-
-| Resource | Type | Key Properties |
+| Attribute | Type | Role |
 |---|---|---|
-| `SpinningWheelBucket` | `AWS::S3::Bucket` | `BlockPublicAcls: true`, `BlockPublicPolicy: true`, `IgnorePublicAcls: true`, `RestrictPublicBuckets: true` |
-| `SpinningWheelBucketPolicy` | `AWS::S3::BucketPolicy` | Grants `s3:GetObject` to CloudFront OAC principal only |
-| `SpinningWheelOAC` | `AWS::CloudFront::OriginAccessControl` | `SigningBehavior: always`, `SigningProtocol: sigv4` |
-| `SpinningWheelDistribution` | `AWS::CloudFront::Distribution` | `ViewerProtocolPolicy: redirect-to-https`, `DefaultRootObject: index.html` |
+| `connectionId` | String | Partition key |
+| `sessionId` | String | GSI partition key (for broadcast queries) |
+| `ttl` | Number | TTL attribute (Unix epoch, now + 24 h) |
 
-CloudFormation stack name: `spinning-wheel`
+GSI: `sessionId-index` on `sessionId` (for querying all connections in a session).
+
+### Registrations_Table (DynamoDB)
+
+| Attribute | Type | Role |
+|---|---|---|
+| `sessionId` | String | Partition key |
+| `name` | String | Sort key |
+| `ttl` | Number | TTL attribute (Unix epoch, now + 24 h) |
+
+### Client-Side State (index.html)
+
+```js
+let names = [];          // current participant names from WebSocket
+let currentAngle = 0;    // radians — cumulative wheel rotation
+let isSpinning = false;  // guard flag
+const sessionId = sessionStorage.getItem('sessionId') || crypto.randomUUID();
+```
+
+### Color Palette
+
+```js
+const COLORS = [
+  "#2d6a4f", "#1e6091", "#52b788", "#74c69d",
+  "#a7c957", "#386641", "#6a994e", "#457b9d"
+];
+```
+
+Colors are assigned by `COLORS[index % COLORS.length]`.
+
+### SAM Template Resources
+
+| Logical ID | Type | Key Properties |
+|---|---|---|
+| `SpinningWheelBucket` | `AWS::S3::Bucket` | All public-access-block settings `true` |
+| `SpinningWheelBucketPolicy` | `AWS::S3::BucketPolicy` | Grants `s3:GetObject` to CloudFront OAC only |
+| `SpinningWheelOAC` | `AWS::CloudFront::OriginAccessControl` | `SigningBehavior: always`, `SigningProtocol: sigv4` |
+| `SpinningWheelDistribution` | `AWS::CloudFront::Distribution` | `redirect-to-https`, `DefaultRootObject: index.html` |
+| `RestApi` | `AWS::Serverless::HttpApi` | CORS enabled |
+| `WebSocketApi` | `AWS::ApiGatewayV2::Api` | `ProtocolType: WEBSOCKET` |
+| `RegisterFunction` | `AWS::Serverless::Function` | Node.js 20.x, handles POST + DELETE /register |
+| `ConnectFunction` | `AWS::Serverless::Function` | Node.js 20.x, handles WS connect/disconnect/$default |
+| `BroadcastFunction` | `AWS::Serverless::Function` | Node.js 20.x, invoked by Register + Connect lambdas |
+| `ConnectionsTable` | `AWS::DynamoDB::Table` | TTL on `ttl` attribute, GSI on `sessionId` |
+| `RegistrationsTable` | `AWS::DynamoDB::Table` | TTL on `ttl` attribute, partition key `sessionId`, sort key `name` |
+
+SAM stack name: `spinning-wheel`
 Region: `us-east-1`
 AWS profile: `workshop`
 
@@ -146,7 +230,7 @@ AWS profile: `workshop`
 *A property is a characteristic or behavior that should hold true across all valid executions of a system — essentially, a formal statement about what the system should do. Properties serve as the bridge between human-readable specifications and machine-verifiable correctness guarantees.*
 
 Property 1: Winner index is always in range
-*For any* rotation angle, the computed `winnerIndex` SHALL be an integer in `[0, N-1]`.
+*For any* rotation angle and any positive integer N, `computeWinnerIndex(angle, N)` SHALL return an integer in `[0, N-1]`.
 **Validates: Requirements 4.3**
 
 Property 2: Spin_Button disabled during spin
@@ -158,16 +242,44 @@ Property 3: Concurrent spin guard
 **Validates: Requirements 6.1**
 
 Property 4: Winner display consistency
-*For any* completed spin, the name displayed in the result area SHALL equal `NAMES[winnerIndex]` where `winnerIndex` is the slot aligned with the Pointer.
+*For any* completed spin with a non-empty names array, the name displayed in the result area SHALL equal `names[winnerIndex]` where `winnerIndex` is the slot aligned with the Pointer.
 **Validates: Requirements 5.1**
 
 Property 5: All slots rendered
-*For any* call to `drawWheel`, every slot in `NAMES` SHALL have exactly one arc segment drawn on the canvas.
-**Validates: Requirements 2.2, 2.3**
+*For any* call to `drawWheel(names, angle)` with a non-empty names array, every name SHALL have exactly one arc segment drawn on the canvas.
+**Validates: Requirements 2.1, 2.3, 2.4**
 
 Property 6: S3 bucket blocks public access
-*For any* deployed CloudFormation stack, the S3 bucket's public access block configuration SHALL have all four block settings (`BlockPublicAcls`, `BlockPublicPolicy`, `IgnorePublicAcls`, `RestrictPublicBuckets`) set to `true`, and the bucket policy SHALL not grant access to any principal other than the CloudFront OAC service principal.
-**Validates: Requirements 7.2**
+*For any* deployed SAM stack, the S3 bucket's public access block configuration SHALL have all four block settings set to `true`, and the bucket policy SHALL not grant access to any principal other than the CloudFront OAC service principal.
+**Validates: Requirements 12.2**
+
+Property 7: Session isolation — registrations are scoped
+*For any* two distinct sessionIds S1 and S2, names registered under S1 SHALL NOT appear in query results for S2.
+**Validates: Requirements 11.2, 11.5**
+
+Property 8: Session isolation — broadcasts are scoped
+*For any* broadcast message for sessionId S1, the message SHALL be delivered only to WebSocket connections whose stored `sessionId` equals S1.
+**Validates: Requirements 11.4, 11.5**
+
+Property 9: Stale connection cleanup
+*For any* broadcast attempt where a connection returns a 410 GoneException, the Broadcast_Lambda SHALL delete that connection record from the Connections_Table and the record SHALL NOT be present after the broadcast completes.
+**Validates: Requirements 6.5**
+
+Property 10: Registration round trip
+*For any* valid `{ sessionId, name }` pair, after a successful `POST /register`, querying the Registrations_Table for that `sessionId` SHALL return a record containing that `name`.
+**Validates: Requirements 8.3**
+
+Property 11: Clear removes all registrations
+*For any* sessionId with N registered names (N ≥ 0), after a successful `DELETE /register`, querying the Registrations_Table for that `sessionId` SHALL return zero records.
+**Validates: Requirements 10.3**
+
+Property 12: Winner notification reaches all connections
+*For any* session with K active WebSocket connections, when a winner is broadcast, all K connections SHALL receive the winner message (excluding stale connections that return 410).
+**Validates: Requirements 5.3**
+
+Property 13: Wheel redraws on name-added
+*For any* sequence of `name-added` WebSocket messages, after each message the Wheel SHALL contain exactly as many Slots as the total number of names received so far.
+**Validates: Requirements 2.5, 9.2**
 
 ## Error Handling
 
@@ -175,24 +287,30 @@ Property 6: S3 bucket blocks public access
 |---|---|
 | Canvas not supported | `<canvas>` fallback text shown by browser |
 | Spin clicked while spinning | `isSpinning` guard silently ignores the click |
-| Zero names | Not possible — `NAMES` is a static constant with ≥ 6 entries |
-| CloudFormation stack already exists | `aws cloudformation deploy` performs a change-set update; no data loss |
-| S3 upload failure | `aws s3 sync` exits with a non-zero code; `deploy.sh` propagates the error and prints a message |
-| CloudFront distribution not yet deployed | `deploy.sh` waits for the stack `CREATE_COMPLETE` / `UPDATE_COMPLETE` status before uploading files |
+| Spin clicked with < 2 names | Show message; do not spin |
+| WebSocket disconnected | Exponential backoff reconnect (1 s, 2 s, 4 s, max 30 s) |
+| Duplicate name registration | Register_Lambda returns 409 Conflict |
+| Stale WebSocket connection (410) | Broadcast_Lambda deletes record and continues |
+| CloudFormation/SAM stack already exists | `sam deploy` performs a change-set update; no data loss |
+| S3 upload failure | `aws s3 sync` exits non-zero; `deploy.sh` propagates error |
+| DynamoDB write failure | Lambda returns 500; client shows error message |
+| Missing `sessionId` in request | Lambda returns 400 Bad Request |
 
 ## Testing Strategy
 
 ### Unit Tests
 
-Focus on the pure logic functions that can be exercised without a DOM:
+Focus on pure logic functions exercisable without a DOM or AWS:
 
-- `winnerIndex` calculation for known angles (e.g., angle = 0 → slot 0, angle = π → slot N/2).
+- `computeWinnerIndex` for known angles (angle = 0 → slot 0, angle = π → slot N/2).
 - Edge case: angle exactly on a slot boundary.
-- `easeOut` function returns 0 at t=0 and 1 at t=1.
+- `easeOut` returns 0 at t=0 and 1 at t=1.
+- Register_Lambda input validation (missing fields, name too long, empty name).
+- Broadcast_Lambda stale connection deletion logic.
 
 ### Property-Based Tests
 
-Use a property-based testing library (e.g., **fast-check** for JavaScript) with a minimum of 100 iterations per property.
+Use **fast-check** with a minimum of 100 iterations per property.
 
 Each test is tagged with its design property for traceability.
 
@@ -203,14 +321,25 @@ Each test is tagged with its design property for traceability.
 | `Feature: spinning-wheel, Property 4` | Winner display consistency |
 | `Feature: spinning-wheel, Property 5` | All slots rendered |
 | `Feature: spinning-wheel, Property 6` | S3 bucket blocks public access |
+| `Feature: spinning-wheel, Property 7` | Session isolation — registrations scoped |
+| `Feature: spinning-wheel, Property 8` | Session isolation — broadcasts scoped |
+| `Feature: spinning-wheel, Property 9` | Stale connection cleanup |
+| `Feature: spinning-wheel, Property 10` | Registration round trip |
+| `Feature: spinning-wheel, Property 11` | Clear removes all registrations |
+| `Feature: spinning-wheel, Property 12` | Winner notification reaches all connections |
+| `Feature: spinning-wheel, Property 13` | Wheel redraws on name-added |
 
-Property tests run against the extracted pure functions (`computeWinnerIndex`, `drawWheel` via an OffscreenCanvas mock) so no real browser animation loop is needed.
+Property tests for Lambda functions use mocked DynamoDB and ApiGatewayManagementApi clients (e.g., via `aws-sdk-client-mock`). Property tests for the wheel renderer use an `OffscreenCanvas` mock.
 
 ### Infrastructure Tests
 
-The CloudFormation template is validated with `aws cloudformation validate-template --profile workshop` before deployment. Property 6 is verified post-deployment by querying the bucket's public access block configuration and bucket policy via the AWS CLI:
-
+The SAM template is validated with:
 ```bash
-aws s3api get-public-access-block --bucket <bucket-name> --profile workshop
-aws s3api get-bucket-policy --bucket <bucket-name> --profile workshop
+sam validate --template infra/template.yaml --profile workshop --region us-east-1
+```
+
+Property 6 is verified post-deployment by querying the bucket's public access block configuration:
+```bash
+aws s3api get-public-access-block --bucket <bucket-name> --profile workshop --region us-east-1
+aws s3api get-bucket-policy --bucket <bucket-name> --profile workshop --region us-east-1
 ```
